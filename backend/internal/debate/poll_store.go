@@ -3,7 +3,9 @@ package debate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -107,6 +109,16 @@ func (ps *PollStore) Vote(debateID, pollID, option, spectatorHash string) (bool,
 	votersKey := fmt.Sprintf("debate:%s:poll:%s:voters", debateID, pollID)
 	countsKey := fmt.Sprintf("debate:%s:poll:%s:counts", debateID, pollID)
 
+	// Reject unknown options before marking the voter, so an invalid request
+	// neither creates a new count field nor uses up the spectator's vote
+	valid, err := ps.isPollOption(debateID, pollID, option)
+	if err != nil {
+		return false, err
+	}
+	if !valid {
+		return false, nil
+	}
+
 	// Check if spectator already voted (using SET)
 	added, err := ps.rdb.SAdd(ps.ctx, votersKey, spectatorHash).Result()
 	if err != nil {
@@ -126,6 +138,28 @@ func (ps *PollStore) Vote(debateID, pollID, option, spectatorHash string) (bool,
 	}
 
 	return true, nil
+}
+
+// isPollOption reports whether option is one of the options the poll was created with.
+func (ps *PollStore) isPollOption(debateID, pollID, option string) (bool, error) {
+	metaKey := fmt.Sprintf("debate:%s:poll:%s:meta", debateID, pollID)
+	metaStr, err := ps.rdb.Get(ps.ctx, metaKey).Result()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return false, fmt.Errorf("failed to read poll metadata: %w", err)
+	}
+
+	var meta PollMetadata
+	if json.Unmarshal([]byte(metaStr), &meta) == nil && len(meta.Options) > 0 {
+		return slices.Contains(meta.Options, option), nil
+	}
+
+	// Polls without usable metadata fall back to their count fields
+	countsKey := fmt.Sprintf("debate:%s:poll:%s:counts", debateID, pollID)
+	exists, err := ps.rdb.HExists(ps.ctx, countsKey, option).Result()
+	if err != nil {
+		return false, fmt.Errorf("failed to check poll option: %w", err)
+	}
+	return exists, nil
 }
 
 // GetPollState returns the current poll state for all polls in a debate

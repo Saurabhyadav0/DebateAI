@@ -46,18 +46,6 @@ func AuthMiddleware(configPath string) gin.HandlerFunc {
 		if err != nil {
 			log.Printf("JWT validation failed for path %s: %v", c.Request.URL.Path, err)
 			log.Printf("Current server time: %s", time.Now().Format(time.RFC3339))
-			// Try to decode token to see expiration time even if invalid
-			if token, decodeErr := jwt.Parse(tokenParts[1], nil); decodeErr == nil {
-				if mapClaims, ok := token.Claims.(jwt.MapClaims); ok {
-					if exp, exists := mapClaims["exp"]; exists {
-						if expFloat, ok := exp.(float64); ok {
-							expTime := time.Unix(int64(expFloat), 0)
-							log.Printf("Token expiration time: %s (Unix: %.0f)", expTime.Format(time.RFC3339), expFloat)
-							log.Printf("Time until expiration: %v", time.Until(expTime))
-						}
-					}
-				}
-			}
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid or expired token", "message": err.Error()})
 			c.Abort()
 			return
@@ -137,9 +125,6 @@ func validateJWT(tokenString, secret string) (jwt.MapClaims, error) {
 	if !token.Valid {
 		return nil, fmt.Errorf("token is invalid")
 	}
-	
-	// Log successful validation for debugging
-	log.Printf("JWT validation successful - Email: %v, Exp: %v", claims["sub"], claims["exp"])
 	
 	return claims, nil
 }

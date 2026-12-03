@@ -3,9 +3,7 @@ package routes
 import (
 	"context"
 	"math"
-	"math/rand"
 	"net/http"
-	"strconv"
 	"time"
 
 	"arguehub/db"
@@ -35,13 +33,20 @@ type Participant struct {
 	Email     string `json:"email" bson:"email,omitempty"`
 }
 
-// generateRoomID creates a random six-digit room ID as a string.
-func generateRoomID() string {
-	rand.Seed(time.Now().UnixNano())
-	return strconv.Itoa(rand.Intn(900000) + 100000)
+// insertRoom stores the room under a fresh ID, retrying if the ID is taken.
+func insertRoom(ctx context.Context, collection *mongo.Collection, room *Room) error {
+	var err error
+	for attempt := 0; attempt < services.MaxRoomIDAttempts; attempt++ {
+		if room.ID, err = services.GenerateRoomID(); err != nil {
+			return err
+		}
+		if _, err = collection.InsertOne(ctx, room); !mongo.IsDuplicateKeyError(err) {
+			return err
+		}
+	}
+	return err
 }
 
-// CreateRoomHandler handles POST /rooms and creates a new debate room.
 // CreateRoomHandler handles POST /rooms and creates a new debate room.
 func CreateRoomHandler(c *gin.Context) {
 	type CreateRoomInput struct {
@@ -102,17 +107,14 @@ func CreateRoomHandler(c *gin.Context) {
 		Email:     user.Email,
 	}
 
-	roomID := generateRoomID()
 	newRoom := Room{
-		ID:           roomID,
 		Type:         input.Type,
 		OwnerID:      creatorParticipant.ID,
 		Participants: []Participant{creatorParticipant},
 	}
 
 	roomCollection := db.MongoDatabase.Collection("rooms")
-	_, err = roomCollection.InsertOne(ctx, newRoom)
-	if err != nil {
+	if err := insertRoom(ctx, roomCollection, &newRoom); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create room"})
 		return
 	}

@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"fmt"
+	"log"
 	"math"
 	"sync"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"arguehub/db"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 // MatchmakingPool represents a user in the matchmaking queue
@@ -175,7 +177,12 @@ func (ms *MatchmakingService) createRoomForMatch(user1, user2 *MatchmakingPool) 
 	// Use atomic operation to create room and remove users from pool
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	roomID := generateRoomID() // Generate room ID (see ID strategy comment below)
+	roomID, err := GenerateRoomID()
+	if err != nil {
+		log.Printf("Failed to create match room: %v", err)
+		ms.returnToPool(user1, user2)
+		return
+	}
 
 	// If DB is not initialized, skip persistence but still complete the match.
 	if db.MongoDatabase == nil {
@@ -207,13 +214,20 @@ func (ms *MatchmakingService) createRoomForMatch(user1, user2 *MatchmakingPool) 
 		"createdAt": time.Now(),
 		"status":    "waiting", // waiting, active, completed
 	}
-	// Insert the room directly
-	_, err := roomCollection.InsertOne(ctx, room)
+	// Insert the room, picking a new ID if this one is already taken
+	for attempt := 1; ; attempt++ {
+		_, err = roomCollection.InsertOne(ctx, room)
+		if !mongo.IsDuplicateKeyError(err) || attempt == MaxRoomIDAttempts {
+			break
+		}
+		if roomID, err = GenerateRoomID(); err != nil {
+			break
+		}
+		room["_id"] = roomID
+	}
 	if err != nil {
-		ms.mutex.Lock()
-		ms.pool[user1.UserID] = user1
-		ms.pool[user2.UserID] = user2
-		ms.mutex.Unlock()
+		log.Printf("Failed to create match room: %v", err)
+		ms.returnToPool(user1, user2)
 		return
 	}
 	// Remove both users from the pool
@@ -244,10 +258,12 @@ func (ms *MatchmakingService) cleanupInactiveUsers() {
 	}
 }
 
-// generateRoomID creates a random six-digit room ID
-func generateRoomID() string {
-	// Simple implementation - in production, ensure uniqueness
-	return fmt.Sprintf("%06d", time.Now().UnixNano()%1000000)
+// returnToPool puts both users back after their room could not be created
+func (ms *MatchmakingService) returnToPool(user1, user2 *MatchmakingPool) {
+	ms.mutex.Lock()
+	defer ms.mutex.Unlock()
+	ms.pool[user1.UserID] = user1
+	ms.pool[user2.UserID] = user2
 }
 
 // RoomCreatedCallback is a function type for notifying when a room is created
